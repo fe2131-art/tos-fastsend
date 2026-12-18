@@ -1,0 +1,105 @@
+# ============================================================
+# FastSend 0.7.3 (#878, wave103 draft)
+# - Upstream image shouchenicu/fastsend:0.7.3 (Hub tag API,
+#   scout 2026-12-17: amd64 60,046,282 B sha256:ca831aadbac3...
+#   / arm64 60,938,415 B, manifest digest sha256:ca831aadbac3...
+#   NOTE: the scout value is the manifest-list digest; the
+#   per-arch digests were re-measured 2026-12-18 (research-878):
+#   amd64 sha256:a76aea098cf2549f0afeb37c242497fe17bec8054d91456e4
+#   c36380f80827ad1, arm64 sha256:6dfa6f204f7c05ad2afa6938e9aa4c
+#   ba664dc5d8c77d49360cd102152041fc5e. 0.7.3 is still the latest
+#   stable tag (no `latest` tag exists upstream).
+#   raw (sha256 81a23f354e101b29139e0fa3291fb383db9bd61c682fc09
+#   64418d783dc108a25, 1083 B) in upstream-LICENSE.txt.
+# - Single container, Nuxt 4 (node:24-alpine final stage),
+#   EXPOSE 3000, CMD ["node", "server/index.mjs"] direct exec.
+#   No upstream docker-compose.yml (raw 404); the official run
+#   is `docker run -p 3000:3000 shouchenicu/fastsend`.
+#   The only env var the scout recorded is NODE_ENV=production.
+# - Auth: NONE (no auth in the upstream README or source).
+#   LAN-only use; anyone on the LAN can open the page and
+#   start or join a transfer with a 4-digit code.
+# - Server role: WebSocket signalling relay only
+#   (server/api/connect.ts: in-memory TTL pools, max 8192
+#   init / 20000 waiting / 20000 paired peers, 10-30 min TTL).
+#   File bytes travel peer-to-peer over WebRTC, NOT through
+#   this server. No database. The only on-disk state is the
+#   `transCount` counter file (see the non-root trap below),
+#   so this package mounts ONE volume (/app/data) for it.
+#   TO BE CONFIRMED by the boot check: the server must start
+#   and serve as uid 1000, and no writes outside /app/data
+#   (and /tmp) must appear.
+# - External comms (VERIFIED in source, app/utils/
+#   publicStunList.ts): the BROWSER contacts public STUN
+#   servers for WebRTC NAT traversal, including
+#   stun1-4.l.google.com:19302 and other public STUN hosts.
+#   This is by design for P2P setup, NOT telemetry. No update
+#   check, telemetry or analytics was found in the server
+#   source read (getIP.post.ts only echoes the request IP
+#   back to the requesting browser). No TURN relay is
+#   configured, so file bytes never pass through a third party.
+# - Non-root trap (VERIFIED in source, server/utils/
+#   TransCount.ts, raw 2026-12-18): the server writes a
+#   `transCount` file with a RELATIVE path at module load
+#   (fs.writeFileSync('transCount', ...)), i.e. against the
+#   process CWD. The image WORKDIR is /app (root-owned), so
+#   uid 1000 would die with EACCES on first start. The
+#   wrapper below mounts the TOS appdata volume at /app/data
+#   and starts node with CWD=/app/data, so `transCount` lands
+#   in appdata (uid 1000-owned by the TOS installer). Static
+#   assets resolve against the server file, not the CWD, so
+#   the move is safe; the boot check proves it.
+# - user: "1000:1000" (TOS convention). The Dockerfile sets
+#   NO USER (upstream runs as root by default) and there is
+#   no non-root user in the image. Boot check must prove node
+#   runs as uid 1000 from /app/data with no chown/setuid step.
+# - Healthcheck probe: NO HEALTHCHECK in the Dockerfile and
+#   no dedicated /api/health endpoint was found in the server
+#   source. Probe is busybox wget --spider GET / (wget is
+#   part of the Alpine busybox base; TO BE CONFIRMED by the
+#   boot check; fall back to curl or a /dev/tcp probe if wget
+#   is absent). GET / returning 200 is also UNCONFIRMED
+#   (Nuxt serves the SPA at /; marked in the .lang).
+# - Folder sync needs HTTPS + File System API (README), so on
+#   TOS plain HTTP single-file transfer is the core function.
+# - No secrets are set in environment as literals (TZ and
+#   NODE_ENV only).
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: shouchenicu/fastsend:0.7.3
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC
+      - NODE_ENV=production
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/app/data
+    ports:
+      - "19481:3000"
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        # TransCount.ts writes a `transCount` counter file with a
+        # RELATIVE path at module load, i.e. against the process
+        # CWD. /app is root-owned, so start node from the appdata
+        # volume (uid 1000-owned) instead; the counter then lives
+        # in /app/data/transCount and survives restarts.
+        cd /app/data
+        exec node /app/server/index.mjs
+    healthcheck:
+      test: ["CMD-SHELL", "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY wget --no-verbose -Y off --tries=1 --spider http://127.0.0.1:3000/ || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+x-app-meta:
+  web:
+    port: 19481
+    protocol: http
